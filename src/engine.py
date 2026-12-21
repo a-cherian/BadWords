@@ -937,7 +937,9 @@ except Exception as e:
         resolved_prompt_repr = repr(initial_prompt_str) if initial_prompt_str else 'None'
         no_speech_thresh_val = 0.6 if islands is not None else prefs.get('ai_no_speech_threshold', 0.2)
         comp_ratio_thresh_val = 2.4 if islands is not None else prefs.get('ai_compression_ratio_threshold', 10.0)
-        single_vad_filter = bool(prefs.get('ai_vad_filter', False) or (lang and str(lang).lower().strip() == 'en'))
+        is_en_lang = bool(lang and str(lang).lower().strip() == 'en')
+        single_vad_filter = bool(prefs.get('ai_vad_filter', False) or is_en_lang)
+        effective_suppress_silence = True if is_en_lang else bool(prefs.get('ai_suppress_silence', False))
 
         if use_chunking:
             log_info(f"[Chunked] {len(islands)} sound islands → in-memory NumPy slicing (backend={'MLX' if use_mlx else 'Faster-Whisper'}).")
@@ -1042,7 +1044,7 @@ try:
                 logprob_threshold={repr(prefs.get('ai_logprob_threshold', -1.0))},
                 compression_ratio_threshold={repr(comp_ratio_thresh_val)},
                 regroup={repr(prefs.get('ai_regroup', False))},
-                suppress_silence={repr(prefs.get('ai_suppress_silence', False))},
+                suppress_silence={repr(effective_suppress_silence)},
                 q_levels={repr(prefs.get('ai_q_levels', 20))},
                 k_size={repr(prefs.get('ai_k_size', 5))},
                 verbose=False
@@ -1062,11 +1064,16 @@ try:
                 compression_ratio_threshold={repr(comp_ratio_thresh_val)},
                 no_repeat_ngram_size={repr(prefs.get('ai_no_repeat_ngram_size', 0))},
                 regroup={repr(prefs.get('ai_regroup', False))},
-                suppress_silence={repr(prefs.get('ai_suppress_silence', False))},
+                suppress_silence={repr(effective_suppress_silence)},
                 q_levels={repr(prefs.get('ai_q_levels', 20))},
                 k_size={repr(prefs.get('ai_k_size', 5))},
                 verbose=False
             )
+        if {repr(is_en_lang)} and chunk_result and getattr(chunk_result, "segments", None):
+            chunk_result.clamp_max()
+            chunk_result.split_by_gap(0.35)
+            chunk_result.split_by_punctuation([(".", " "), ("?", " "), ("!", " "), (";", " ")])
+            chunk_result.split_by_length(max_words=12, max_chars=72)
         if chunk_result.segments:
             for seg in chunk_result.segments:
                 seg_obj = {{
@@ -1161,7 +1168,7 @@ try:
             logprob_threshold={repr(prefs.get('ai_logprob_threshold', -1.0))},
             compression_ratio_threshold={repr(prefs.get('ai_compression_ratio_threshold', 10.0))},
             regroup={repr(prefs.get('ai_regroup', False))},
-            suppress_silence={repr(prefs.get('ai_suppress_silence', False))},
+            suppress_silence={repr(effective_suppress_silence)},
             q_levels={repr(prefs.get('ai_q_levels', 20))},
             k_size={repr(prefs.get('ai_k_size', 5))}
         )
@@ -1189,10 +1196,15 @@ try:
             compression_ratio_threshold={repr(prefs.get('ai_compression_ratio_threshold', 10.0))},
             no_repeat_ngram_size={repr(prefs.get('ai_no_repeat_ngram_size', 0))},
             regroup={repr(prefs.get('ai_regroup', False))},
-            suppress_silence={repr(prefs.get('ai_suppress_silence', False))},
+            suppress_silence={repr(effective_suppress_silence)},
             q_levels={repr(prefs.get('ai_q_levels', 20))},
             k_size={repr(prefs.get('ai_k_size', 5))}
         )
+    if {repr(is_en_lang)} and result and getattr(result, "segments", None):
+        result.clamp_max()
+        result.split_by_gap(0.35)
+        result.split_by_punctuation([(".", " "), ("?", " "), ("!", " "), (";", " ")])
+        result.split_by_length(max_words=12, max_chars=72)
     
     output_segments = []
     
@@ -3434,6 +3446,12 @@ except Exception as e:
                 new_tl_name = fb_tl_name
                 log_info(f"assemble_timeline: Fallback succeeded → '{new_tl_name}'")
                 
+                # Refresh context to avoid stale bridge handles after long chunked assembly
+                try:
+                    self.resolve_handler.refresh_context()
+                except Exception:
+                    pass
+
                 # Add an empty subtitle track to the fallback timeline
                 curr_tl = self.resolve_handler.project.GetCurrentTimeline()
                 if curr_tl and hasattr(curr_tl, 'AddTrack'):

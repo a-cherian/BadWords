@@ -2114,17 +2114,56 @@ class ResolveHandler:
 
             total_clips = len(clip_infos)
             chunk_size = 50 # Process 50 clips at a time
-            
+            self.last_valid_ops = list(valid_ops)
+
+            def _resolve_op_color(op_obj):
+                op_type = str(op_obj['type'])
+                c = COLOR_MAP.get(op_type)
+                if not c and op_type.startswith("custom_"):
+                    c = op_type.split("_")[1]
+                return c
+
             log_info(f"Starting lazy assembly of {total_clips} clips in chunks of {chunk_size}...")
-            
+            rec_cursor = int(new_tl.GetStartFrame() or 0)
+            colored_in_chunks = 0
+            saw_paired_returns = False
+
             for i in range(0, total_clips, chunk_size):
                 chunk = clip_infos[i:i + chunk_size]
-                self.media_pool.AppendToTimeline(chunk)
-                
+                chunk_ops = valid_ops[i:i + chunk_size]
+                chunk_map = []
+                for op in chunk_ops:
+                    dur = int(op['e']) - int(op['s'])
+                    chunk_map.append((rec_cursor, _resolve_op_color(op)))
+                    rec_cursor += dur
+
+                appended_items = self.media_pool.AppendToTimeline(chunk) or []
+                if len(appended_items) >= 2 * len(chunk):
+                    saw_paired_returns = True
+
+                for item in appended_items:
+                    if not item:
+                        continue
+                    try:
+                        item_start = int(item.GetStart())
+                    except Exception:
+                        continue
+                    match_color = None
+                    for exp_start, c in chunk_map:
+                        if abs(exp_start - item_start) <= 2:
+                            match_color = c
+                            break
+                    if match_color:
+                        try:
+                            item.SetClipColor(match_color)
+                            colored_in_chunks += 1
+                        except Exception:
+                            pass
+
                 if progress_callback:
                     current_count = min(i + chunk_size, total_clips)
                     progress_callback(current_count, total_clips)
-                    
+
                 # NOTE: time.sleep(0.05) is removed because the UI is frozen on the Media page.
 
             # Cleanup video if audio_only_mode
@@ -2134,45 +2173,38 @@ class ResolveHandler:
                     try: new_tl.DeleteClips(video_garbage, False)
                     except Exception as e: log_error(f"Failed to delete video garbage clips: {e}")
 
-            # Apply Colors
-            video_items = [] if audio_only_mode else (new_tl.GetItemListInTrack("video", 1) or [])
-            audio_items = new_tl.GetItemListInTrack("audio", 1) or []
-            
-            if video_items:
-                for i, item in enumerate(video_items):
-                    if item and i < len(valid_ops):
-                        op_type = str(valid_ops[i]['type'])
-                        color = COLOR_MAP.get(op_type)
-                        if not color and op_type.startswith("custom_"):
-                            color = op_type.split("_")[1]
-                        if color: item.SetClipColor(color)
-            
-            if len(audio_items) == len(valid_ops):
-                 for i, item in enumerate(audio_items):
-                    if item:
-                        op_type = str(valid_ops[i]['type'])
-                        color = COLOR_MAP.get(op_type)
-                        if not color and op_type.startswith("custom_"):
-                            color = op_type.split("_")[1]
-                        if color: item.SetClipColor(color)
-            else:
-                current_rec_head = new_tl.GetStartFrame()
-                ops_map = []
-                for op in valid_ops:
-                    dur = int(op['e']) - int(op['s'])
-                    ops_map.append({'op': op, 'start': current_rec_head, 'dur': dur})
-                    current_rec_head += dur
-                
-                for a_item in audio_items:
-                    if not a_item: continue
-                    a_start = a_item.GetStart()
-                    match = next((m for m in ops_map if abs(m['start'] - a_start) <= 2), None)
-                    if match:
-                        op_type = str(match['op']['type'])
-                        color = COLOR_MAP.get(op_type)
-                        if not color and op_type.startswith("custom_"):
-                            color = op_type.split("_")[1]
-                        if color: a_item.SetClipColor(color)
+            # Fallback coloring via GetItemListInTrack only when chunk returns didn't already cover both tracks
+            # and timeline is small enough not to hit bridge truncation limits.
+            if (colored_in_chunks == 0 or not saw_paired_returns) and total_clips <= 1800:
+                if colored_in_chunks == 0:
+                    video_items = [] if audio_only_mode else (new_tl.GetItemListInTrack("video", 1) or [])
+                    if video_items:
+                        for i, item in enumerate(video_items):
+                            if item and i < len(valid_ops):
+                                color = _resolve_op_color(valid_ops[i])
+                                if color: item.SetClipColor(color)
+
+                audio_items = new_tl.GetItemListInTrack("audio", 1) or []
+                if len(audio_items) == len(valid_ops):
+                    for i, item in enumerate(audio_items):
+                        if item:
+                            color = _resolve_op_color(valid_ops[i])
+                            if color: item.SetClipColor(color)
+                else:
+                    current_rec_head = new_tl.GetStartFrame()
+                    ops_map = []
+                    for op in valid_ops:
+                        dur = int(op['e']) - int(op['s'])
+                        ops_map.append({'op': op, 'start': current_rec_head, 'dur': dur})
+                        current_rec_head += dur
+
+                    for a_item in audio_items:
+                        if not a_item: continue
+                        a_start = a_item.GetStart()
+                        match = next((m for m in ops_map if abs(m['start'] - a_start) <= 2), None)
+                        if match:
+                            color = _resolve_op_color(match['op'])
+                            if color: a_item.SetClipColor(color)
 
             # Reset Playhead
             try:
